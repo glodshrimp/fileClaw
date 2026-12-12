@@ -1,8 +1,9 @@
 import React, { useState, useEffect } from 'react';
 import { useLocation } from 'react-router-dom';
-import { Bell, HelpCircle, Minus, Square, X, Activity, PanelLeftClose, PanelLeftOpen, PanelRightClose, PanelRightOpen } from 'lucide-react';
+import { HelpCircle, Minus, Square, X, Activity, PanelLeftClose, PanelLeftOpen, PanelRightClose, PanelRightOpen } from 'lucide-react';
 import { getCurrentWindow } from '@tauri-apps/api/window';
 import { useWorkspaceStore } from '../../contexts/useWorkspaceStore';
+import { ReminderBellPopover } from '../reminders/ReminderBellPopover';
 
 // Stable platform check
 const IS_MAC = navigator.userAgent.includes('Mac');
@@ -40,15 +41,22 @@ const Header: React.FC = () => {
   }, []);
 
   const getPageTitle = () => {
+    if (location.pathname.startsWith('/workspace')) {
+      return '代码工作区';
+    }
     switch (location.pathname) {
       case '/projects':
         return '项目目录管理';
+      case '/tracking':
+        return '项目追踪 · 提醒事项';
       case '/systems':
         return '在线系统管理';
       case '/accounts':
         return '账号信息管理';
       case '/ssh':
         return 'SSH 信息管理';
+      case '/chat':
+        return 'AI 助手';
       case '/settings':
         return '系统设置';
       default:
@@ -120,7 +128,7 @@ const Header: React.FC = () => {
         style={{ WebkitAppRegion: 'no-drag' } as any}
       >
         <div className="flex items-center space-x-1.5 mr-4 border-r border-border pr-4">
-          {isWorkspacePage ? (
+          {isWorkspacePage && (
             <>
               <button
                 type="button"
@@ -152,11 +160,8 @@ const Header: React.FC = () => {
                 )}
               </button>
             </>
-          ) : (
-            <button type="button" className="p-1.5 hover:bg-background-secondary rounded-md transition-colors">
-              <Bell className="w-4 h-4 text-text-secondary" />
-            </button>
           )}
+          <ReminderBellPopover />
           <button type="button" className="p-1.5 hover:bg-background-secondary rounded-md transition-colors">
             <HelpCircle className="w-4 h-4 text-text-secondary" />
           </button>

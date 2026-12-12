@@ -104,6 +104,7 @@ pub fn run() {
             fs::open_directory,
             fs::reveal_in_folder,
             fs::execute_bash_command,
+            fs::send_system_notification,
             
             // PTY Commands
             pty::pty_spawn,

@@ -618,3 +618,49 @@ pub fn execute_bash_command(command: String, cwd: Option<String>) -> Result<Stri
     }
 }
 
+#[tauri::command]
+pub async fn send_system_notification(
+    title: String,
+    body: String,
+    subtitle: Option<String>,
+) -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    {
+        let sub = subtitle.unwrap_or_default();
+        let status = tokio::task::spawn_blocking(move || {
+            let script = r#"on run argv
+  set notifTitle to item 1 of argv
+  set notifBody to item 2 of argv
+  set notifSubtitle to item 3 of argv
+  if notifSubtitle is not "" then
+    display notification notifBody with title notifTitle subtitle notifSubtitle sound name "Glass"
+  else
+    display notification notifBody with title notifTitle sound name "Glass"
+  end if
+end run"#;
+            std::process::Command::new("osascript")
+                .arg("-e")
+                .arg(script)
+                .arg(&title)
+                .arg(&body)
+                .arg(&sub)
+                .status()
+        })
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| format!("Failed to trigger macOS notification: {}", e))?;
+
+        if status.success() {
+            return Ok(());
+        }
+        return Err("osascript notification exited with non-zero status".to_string());
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (title, body, subtitle);
+        Err("Native OS notification delegates to Web Notification fallback on this platform".to_string())
+    }
+}
+
+

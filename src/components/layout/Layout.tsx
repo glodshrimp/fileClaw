@@ -7,6 +7,7 @@ import SSHPage from '../../pages/SSHPage';
 import ChatPage from '../../pages/ChatPage/index';
 import { ToastViewport } from '../ui/ToastViewport';
 import { GlobalConfirmModal } from '../ui/ModalDialog';
+import { ReminderMonitor } from '../reminders/ReminderMonitor';
 
 interface LayoutProps {
   children: ReactNode;
@@ -27,8 +28,12 @@ interface LayoutProps {
  */
 const Layout: React.FC<LayoutProps> = ({ children }) => {
   const { pathname } = useLocation();
-  // Full-bleed pages: terminal/ssh/workspace need every pixel (no padding)
-  const isFullBleed = pathname === '/ssh' || pathname === '/chat' || pathname.startsWith('/workspace');
+  // Full-bleed pages: terminal/ssh/workspace/tracking need edge-to-edge split panes
+  const isFullBleed =
+    pathname === '/ssh' ||
+    pathname === '/chat' ||
+    pathname === '/tracking' ||
+    pathname.startsWith('/workspace');
 
   return (
     <div className="flex flex-col h-screen bg-background overflow-hidden">
@@ -62,6 +67,7 @@ const Layout: React.FC<LayoutProps> = ({ children }) => {
 
       {/* ── Bottom: Footer ── */}
       <Footer />
+      <ReminderMonitor />
       <ToastViewport />
       <GlobalConfirmModal />
     </div>

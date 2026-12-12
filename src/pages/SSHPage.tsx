@@ -85,7 +85,7 @@ const SSHPage: React.FC = () => {
 
   const [formData, setFormData] = useState({
     protocol: 'ssh' as ConnectionProtocol,
-    name: '', host: '', port: '22', username: '', keyPath: '', password: '', description: '', group: '',
+    name: '', host: '', port: '22', username: '', keyPath: '', passphrase: '', password: '', description: '', group: '',
     serialPort: '',
     baudRate: '115200',
     dataBits: '8',
@@ -217,11 +217,21 @@ const SSHPage: React.FC = () => {
   const [closingKey, setClosingKey] = useState<string | null>(null); // for disconnect confirm
   const [activeTunnels, setActiveTunnels] = useState<Set<string>>(new Set());
   const [openedSftpKeys, setOpenedSftpKeys] = useState<Set<string>>(new Set());
+  const [showFormPassphrase, setShowFormPassphrase] = useState(false);
+  const [passphrasePrompt, setPassphrasePrompt] = useState<{
+    sessionKey: string;
+    ssh: SSHInfo;
+    error?: string;
+  } | null>(null);
+  const [promptPassphraseValue, setPromptPassphraseValue] = useState('');
+  const [promptShowPassphrase, setPromptShowPassphrase] = useState(false);
+  const [promptRememberPassphrase, setPromptRememberPassphrase] = useState(true);
 
   const reconnectAttemptsRef = React.useRef<Record<string, number>>({});
   const reconnectTimersRef = React.useRef<Record<string, ReturnType<typeof setTimeout>>>({});
   const hasConnectedRef = React.useRef<Set<string>>(new Set());
   const closingKeysRef = React.useRef<Set<string>>(new Set());
+  const sessionPassphrasesRef = React.useRef<Record<string, string>>({});
   const sessionsRef = React.useRef(sessions);
   sessionsRef.current = sessions;
 
@@ -344,6 +354,7 @@ const SSHPage: React.FC = () => {
         host: sLatest.ssh.host, port: sLatest.ssh.port, username: sLatest.ssh.username,
         password: sLatest.ssh.password || undefined,
         keyPath: sLatest.ssh.keyPath || undefined,
+        passphrase: sessionPassphrasesRef.current[key] || sLatest.ssh.passphrase || undefined,
       };
 
       window.electronAPI.sshConnect(key, options)
@@ -433,6 +444,7 @@ const SSHPage: React.FC = () => {
       username: ssh.username,
       password: ssh.password || undefined,
       keyPath: ssh.keyPath || undefined,
+      passphrase: sessionPassphrasesRef.current[key] || ssh.passphrase || undefined,
     };
 
     // Yield briefly so TerminalPane mounts and registers ssh-output listener before
@@ -448,6 +460,11 @@ const SSHPage: React.FC = () => {
           type: 'UPDATE_SSH_SESSION',
           payload: { ...latest, connStatus: res.success ? 'connected' : 'error', connError: res.error || '连接失败' }
         });
+        if (!res.success && res.needPassphrase) {
+          setPromptPassphraseValue('');
+          setPromptShowPassphrase(false);
+          setPassphrasePrompt({ sessionKey: key, ssh: latest.ssh, error: res.error });
+        }
         if (res.success) {
           await startSessionTunnels(key, ssh.tunnels);
         }
@@ -499,7 +516,11 @@ const SSHPage: React.FC = () => {
     setClosingKey(null);
     clearReconnectTimer(key);
     delete reconnectAttemptsRef.current[key];
+    delete sessionPassphrasesRef.current[key];
     hasConnectedRef.current.delete(key);
+    if (passphrasePrompt?.sessionKey === key) {
+      setPassphrasePrompt(null);
+    }
     setActiveTunnels(prev => {
       const next = new Set(prev);
       Array.from(next).forEach(k => {
@@ -595,6 +616,7 @@ const SSHPage: React.FC = () => {
       host: s.ssh.host, port: s.ssh.port, username: s.ssh.username,
       password: s.ssh.password || undefined,
       keyPath: s.ssh.keyPath || undefined,
+      passphrase: sessionPassphrasesRef.current[key] || s.ssh.passphrase || undefined,
     };
     window.electronAPI.sshConnect(key, options)
       .then(async (res) => {
@@ -608,6 +630,11 @@ const SSHPage: React.FC = () => {
           type: 'UPDATE_SSH_SESSION',
           payload: { ...latest, connStatus: res.success ? 'connected' : 'error', connError: res.error || '连接失败' }
         });
+        if (!res.success && res.needPassphrase) {
+          setPromptPassphraseValue('');
+          setPromptShowPassphrase(false);
+          setPassphrasePrompt({ sessionKey: key, ssh: latest.ssh, error: res.error });
+        }
         if (res.success) {
           await startSessionTunnels(key, latest.ssh.tunnels);
         }
@@ -617,6 +644,78 @@ const SSHPage: React.FC = () => {
         dispatch({
           type: 'UPDATE_SSH_SESSION',
           payload: { ...latest, connStatus: 'error', connError: err?.message || '未知错误' }
+        });
+      });
+  };
+
+  const handlePassphraseSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!passphrasePrompt) return;
+    const { sessionKey, ssh } = passphrasePrompt;
+    const entered = promptPassphraseValue;
+    if (!entered) return;
+
+    sessionPassphrasesRef.current[sessionKey] = entered;
+    setPassphrasePrompt(null);
+    setPromptPassphraseValue('');
+
+    let nextSsh = ssh;
+    if (promptRememberPassphrase) {
+      nextSsh = { ...ssh, passphrase: entered, updatedAt: new Date().toISOString() };
+      try {
+        const updated = await window.electronAPI?.updateSSHInfo(ssh.id, nextSsh);
+        nextSsh = (updated as any) || nextSsh;
+        dispatch({ type: 'UPDATE_SSH_INFO', payload: nextSsh });
+      } catch (err) {
+        console.error('Failed to persist SSH passphrase:', err);
+      }
+    }
+
+    const latest = sessionsRef.current.find(ss => ss.key === sessionKey);
+    if (latest) {
+      dispatch({
+        type: 'UPDATE_SSH_SESSION',
+        payload: { ...latest, ssh: nextSsh, connStatus: 'connecting', connError: '' },
+      });
+    }
+
+    const options = {
+      host: nextSsh.host,
+      port: nextSsh.port,
+      username: nextSsh.username,
+      password: nextSsh.password || undefined,
+      keyPath: nextSsh.keyPath || undefined,
+      passphrase: entered,
+    };
+
+    window.electronAPI.sshConnect(sessionKey, options)
+      .then(async (res) => {
+        const cur = sessionsRef.current.find(ss => ss.key === sessionKey) || latest;
+        if (!cur) return;
+        if (res.success) {
+          hasConnectedRef.current.add(sessionKey);
+          window.electronAPI.emitSshReconnected(sessionKey);
+        }
+        dispatch({
+          type: 'UPDATE_SSH_SESSION',
+          payload: { ...cur, ssh: nextSsh, connStatus: res.success ? 'connected' : 'error', connError: res.error || '连接失败' },
+        });
+        if (!res.success && res.needPassphrase) {
+          delete sessionPassphrasesRef.current[sessionKey];
+          setPromptPassphraseValue('');
+          setPromptShowPassphrase(false);
+          setPassphrasePrompt({ sessionKey, ssh: nextSsh, error: res.error });
+        }
+        if (res.success) {
+          await startSessionTunnels(sessionKey, nextSsh.tunnels);
+        }
+      })
+      .catch((err: any) => {
+        const cur = sessionsRef.current.find(ss => ss.key === sessionKey) || latest;
+        if (!cur) return;
+        dispatch({
+          type: 'UPDATE_SSH_SESSION',
+          payload: { ...cur, connStatus: 'error', connError: err?.message || '未知错误' },
         });
       });
   };
@@ -704,6 +803,7 @@ const SSHPage: React.FC = () => {
       port: proto === 'ssh' ? (parseInt(formData.port, 10) || 22) : (proto === 'serial' ? parsedBaudRate : 0),
       username: proto === 'ssh' ? formData.username.trim() : (proto === 'serial' ? 'serial' : 'local'),
       keyPath: proto === 'ssh' ? (formData.keyPath.trim() || undefined) : undefined,
+      passphrase: proto === 'ssh' && formData.keyPath.trim() ? (formData.passphrase || undefined) : undefined,
       password: proto === 'ssh' ? (formData.password || undefined) : undefined,
       serialPort: proto === 'serial' ? trimmedSerialPort : undefined,
       baudRate: proto === 'serial' ? parsedBaudRate : undefined,
@@ -770,7 +870,7 @@ const SSHPage: React.FC = () => {
   const resetForm = () => {
     setFormData({
       protocol: 'ssh',
-      name: '', host: '', port: '22', username: '', keyPath: '', password: '', description: '', group: '',
+      name: '', host: '', port: '22', username: '', keyPath: '', passphrase: '', password: '', description: '', group: '',
       serialPort: '',
       baudRate: '115200',
       dataBits: '8',
@@ -783,6 +883,7 @@ const SSHPage: React.FC = () => {
       shell: '',
       tunnels: [],
     });
+    setShowFormPassphrase(false);
     setCustomSerialPortMode(false);
     setCustomBaudRateMode(false);
     setShowSystemSerialPorts(false);
@@ -797,6 +898,7 @@ const SSHPage: React.FC = () => {
       protocol: getProtocol(ssh),
       name: ssh.name, host: ssh.host, port: (ssh.port || 22).toString(),
       username: ssh.username, keyPath: ssh.keyPath || '',
+      passphrase: ssh.passphrase || '',
       password: ssh.password || '', description: ssh.description || '',
       group: ssh.group || '',
       serialPort: ssh.serialPort || '',
@@ -811,6 +913,7 @@ const SSHPage: React.FC = () => {
       shell: ssh.shell || '',
       tunnels: ssh.tunnels || [],
     });
+    setShowFormPassphrase(false);
     setCustomSerialPortMode(false);
     setCustomBaudRateMode(!PRESET_BAUD_RATES.includes(baudStr));
     setShowSystemSerialPorts(false);
@@ -1715,6 +1818,87 @@ const SSHPage: React.FC = () => {
           </div>
         ))}
 
+        {/* Passphrase prompt dialog for encrypted SSH keys */}
+        {passphrasePrompt && (
+          <div className="absolute inset-0 z-30 bg-black/60 backdrop-blur-sm flex items-center justify-center p-4">
+            <form
+              onSubmit={handlePassphraseSubmit}
+              className="bg-background border border-border rounded-2xl shadow-2xl p-5 w-full max-w-md animate-slide-in"
+            >
+              <div className="flex items-center space-x-3 mb-4">
+                <div className="w-10 h-10 rounded-full bg-blue-500/10 flex items-center justify-center flex-shrink-0">
+                  <Shield className="w-5 h-5 text-blue-500" />
+                </div>
+                <div className="min-w-0">
+                  <h3 className="text-base font-bold text-text-primary">输入密钥口令 (Passphrase)</h3>
+                  <p className="text-xs text-text-secondary mt-0.5 truncate">
+                    {passphrasePrompt.ssh.name} · {passphrasePrompt.ssh.keyPath}
+                  </p>
+                </div>
+              </div>
+
+              {passphrasePrompt.error && (
+                <div className="mb-3 px-3 py-2 rounded-lg bg-amber-500/10 border border-amber-500/25 text-amber-400 text-xs break-all">
+                  {passphrasePrompt.error}
+                </div>
+              )}
+
+              <div className="mb-3">
+                <label className="block text-xs font-medium text-text-secondary mb-1.5">私钥解密口令</label>
+                <div className="relative">
+                  <input
+                    type={promptShowPassphrase ? 'text' : 'password'}
+                    autoFocus
+                    value={promptPassphraseValue}
+                    onChange={(e) => setPromptPassphraseValue(e.target.value)}
+                    className="input-base pr-9"
+                    placeholder="请输入私钥 Passphrase..."
+                    required
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setPromptShowPassphrase(prev => !prev)}
+                    className="absolute right-2.5 top-1/2 -translate-y-1/2 text-text-tertiary hover:text-text-primary"
+                    title={promptShowPassphrase ? '隐藏口令' : '显示口令'}
+                  >
+                    {promptShowPassphrase ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                  </button>
+                </div>
+              </div>
+
+              <label className="flex items-center space-x-2 text-xs text-text-secondary mb-5 cursor-pointer select-none">
+                <input
+                  type="checkbox"
+                  checked={promptRememberPassphrase}
+                  onChange={(e) => setPromptRememberPassphrase(e.target.checked)}
+                  className="rounded border-border text-primary focus:ring-primary"
+                />
+                <span>记住口令到此连接配置（下次自动解锁）</span>
+              </label>
+
+              <div className="flex space-x-3">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setPassphrasePrompt(null);
+                    setPromptPassphraseValue('');
+                  }}
+                  className="btn-secondary flex-1 py-2"
+                >
+                  取消
+                </button>
+                <button
+                  type="submit"
+                  disabled={!promptPassphraseValue}
+                  className="btn-primary flex-1 py-2 disabled:opacity-50"
+                >
+                  解锁并连接
+                </button>
+              </div>
+            </form>
+          </div>
+        )}
+
         {/* Disconnect confirmation dialog */}
         {closingKey && (
           <div className="absolute inset-0 z-30 bg-black/60 backdrop-blur-sm flex items-center justify-center p-4">
@@ -2158,7 +2342,7 @@ const SSHPage: React.FC = () => {
                     <div>
                       <label className="block text-sm font-medium text-text-secondary mb-1.5">密钥路径（可选）</label>
                       <div className="flex items-center gap-2">
-                        <input type="text" value={formData.keyPath} onChange={(e) => setFormData({ ...formData, keyPath: e.target.value })} className="input-base flex-1" placeholder="~/.ssh/id_rsa" />
+                        <input type="text" value={formData.keyPath} onChange={(e) => setFormData({ ...formData, keyPath: e.target.value })} className="input-base flex-1" placeholder="~/.ssh/id_ed25519 或 ~/.ssh/id_rsa" />
                         <button
                           type="button"
                           onClick={async () => {
@@ -2183,9 +2367,31 @@ const SSHPage: React.FC = () => {
                         </button>
                       </div>
                     </div>
+                    {formData.keyPath.trim() && (
+                      <div>
+                        <label className="block text-sm font-medium text-text-secondary mb-1.5">密钥口令 / Passphrase（可选）</label>
+                        <div className="relative">
+                          <input
+                            type={showFormPassphrase ? 'text' : 'password'}
+                            value={formData.passphrase}
+                            onChange={(e) => setFormData({ ...formData, passphrase: e.target.value })}
+                            className="input-base pr-9"
+                            placeholder="私钥设置了加密口令时填写，留空则在连接时提示输入"
+                          />
+                          <button
+                            type="button"
+                            onClick={() => setShowFormPassphrase(prev => !prev)}
+                            className="absolute right-2.5 top-1/2 -translate-y-1/2 text-text-tertiary hover:text-text-primary"
+                            title={showFormPassphrase ? '隐藏口令' : '显示口令'}
+                          >
+                            {showFormPassphrase ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                          </button>
+                        </div>
+                      </div>
+                    )}
                     <div>
                       <label className="block text-sm font-medium text-text-secondary mb-1.5">密码（可选）</label>
-                      <input type="password" value={formData.password} onChange={(e) => setFormData({ ...formData, password: e.target.value })} className="input-base" />
+                      <input type="password" value={formData.password} onChange={(e) => setFormData({ ...formData, password: e.target.value })} className="input-base" placeholder="使用密码登录时填写" />
                     </div>
                   </>
                 )}

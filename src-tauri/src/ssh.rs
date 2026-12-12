@@ -47,6 +47,7 @@ pub struct SshSession {
     username: String,
     password: Option<String>,
     key_path: Option<String>,
+    passphrase: Option<String>,
     tunnel_session: Option<ssh2::Session>,
     _tunnel_tcp: Option<TcpStream>,
     shell_session: Option<ssh2::Session>,
@@ -89,7 +90,7 @@ impl SessionEntry {
         }
     }
 
-    fn connection_params(&self) -> Result<(String, u16, String, Option<String>, Option<String>), String> {
+    fn connection_params(&self) -> Result<(String, u16, String, Option<String>, Option<String>, Option<String>), String> {
         let inner = self.inner.lock().map_err(|e| e.to_string())?;
         Ok((
             inner.host.clone(),
@@ -97,6 +98,7 @@ impl SessionEntry {
             inner.username.clone(),
             inner.password.clone(),
             inner.key_path.clone(),
+            inner.passphrase.clone(),
         ))
     }
 
@@ -191,11 +193,53 @@ fn expand_tilde(path_str: &str) -> std::path::PathBuf {
     std::path::PathBuf::from(trimmed)
 }
 
+const PASSPHRASE_REQUIRED_PREFIX: &str = "PASSPHRASE_REQUIRED:";
+
+/// Detect whether an SSH private key file (PEM, PKCS#8, or OpenSSH v1 format) is encrypted with a passphrase.
+fn is_private_key_encrypted(path: &Path) -> bool {
+    let Ok(content) = std::fs::read_to_string(path) else {
+        return false;
+    };
+    if content.contains("-----BEGIN ENCRYPTED PRIVATE KEY-----")
+        || content.contains("Proc-Type: 4,ENCRYPTED")
+        || content.contains("DEK-Info:")
+    {
+        return true;
+    }
+    if content.contains("-----BEGIN OPENSSH PRIVATE KEY-----") {
+        let b64: String = content
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty() && !l.starts_with("-----"))
+            .collect();
+        use base64::Engine as _;
+        if let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(&b64) {
+            const MAGIC: &[u8] = b"openssh-key-v1\0";
+            if bytes.len() >= MAGIC.len() + 4 && &bytes[..MAGIC.len()] == MAGIC {
+                let len_offset = MAGIC.len();
+                let cipher_len = u32::from_be_bytes([
+                    bytes[len_offset],
+                    bytes[len_offset + 1],
+                    bytes[len_offset + 2],
+                    bytes[len_offset + 3],
+                ]) as usize;
+                let cipher_start = len_offset + 4;
+                if let Some(cipher) = bytes.get(cipher_start..cipher_start + cipher_len) {
+                    return cipher != b"none";
+                }
+            }
+        }
+    }
+    false
+}
+
 #[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct SshConnectResult {
     success: bool,
     error: Option<String>,
     message: Option<String>,
+    need_passphrase: bool,
 }
 
 #[derive(Serialize)]
@@ -267,6 +311,7 @@ fn connect_session_with_progress(
     username: &str,
     password: Option<&str>,
     key_path: Option<&str>,
+    passphrase: Option<&str>,
     tcp_timeout_secs: u64,
     progress: Option<&(AppHandle, String)>,
 ) -> Result<(ssh2::Session, TcpStream), String> {
@@ -292,9 +337,97 @@ fn connect_session_with_progress(
 
     if let Some(path_str) = key_path.filter(|s| !s.trim().is_empty()) {
         let expanded_path = expand_tilde(path_str);
-        session
-            .userauth_pubkey_file(username, None, &expanded_path, password)
-            .map_err(|e| format!("Public key authentication failed ({}): {}", expanded_path.display(), e))?;
+        if !expanded_path.exists() {
+            return Err(format!("私钥文件不存在: {}", expanded_path.display()));
+        }
+
+        let key_encrypted = is_private_key_encrypted(&expanded_path);
+        let pub_candidate = std::path::PathBuf::from(format!("{}.pub", expanded_path.display()));
+        let pubkey_opt = if pub_candidate.is_file() {
+            Some(pub_candidate.as_path())
+        } else {
+            None
+        };
+
+        // Prefer dedicated passphrase; fall back to legacy password field if key is encrypted
+        let explicit_pass = passphrase.filter(|s| !s.is_empty());
+        let effective_pass = explicit_pass.or_else(|| {
+            if key_encrypted {
+                password.filter(|s| !s.is_empty())
+            } else {
+                None
+            }
+        });
+
+        if key_encrypted && effective_pass.is_none() {
+            // Try ssh-agent first (e.g. macOS Keychain / ssh-add) before prompting for passphrase
+            if session.userauth_agent(username).is_ok() && session.authenticated() {
+                // Authenticated via ssh-agent
+            } else {
+                return Err(format!(
+                    "{}该私钥已加密，请输入密钥口令 (Passphrase) ({})",
+                    PASSPHRASE_REQUIRED_PREFIX,
+                    expanded_path.display()
+                ));
+            }
+        }
+
+        if !session.authenticated() {
+            // Pass Some("") instead of None for unencrypted keys so OpenSSL never tries to prompt on /dev/tty
+            let pass_for_libssh2 = effective_pass.or(Some(""));
+            let auth_res = match session.userauth_pubkey_file(
+                username,
+                pubkey_opt,
+                &expanded_path,
+                pass_for_libssh2,
+            ) {
+                Ok(()) => Ok(()),
+                Err(first_err) if pubkey_opt.is_some() => {
+                    // Retry without sibling .pub in case it doesn't match the private key
+                    session
+                        .userauth_pubkey_file(username, None, &expanded_path, pass_for_libssh2)
+                        .map_err(|_| first_err)
+                }
+                Err(err) => Err(err),
+            };
+
+            if let Err(e) = auth_res {
+                let err_str = e.to_string();
+                let lower = err_str.to_lowercase();
+                let is_passphrase_err = key_encrypted
+                    || lower.contains("passphrase")
+                    || lower.contains("decrypt")
+                    || lower.contains("callback returned error")
+                    || e.code() == ssh2::ErrorCode::Session(-19);
+
+                // If key auth failed and no passphrase was supplied, try ssh-agent as a fallback
+                if effective_pass.is_none() && session.userauth_agent(username).is_ok() && session.authenticated() {
+                    // Authenticated via ssh-agent
+                } else if is_passphrase_err {
+                    let msg = if effective_pass.is_some() {
+                        format!(
+                            "{}私钥口令 (Passphrase) 错误或无法解密私钥 ({}): {}",
+                            PASSPHRASE_REQUIRED_PREFIX,
+                            expanded_path.display(),
+                            err_str
+                        )
+                    } else {
+                        format!(
+                            "{}该私钥已加密，请输入密钥口令 (Passphrase) ({})",
+                            PASSPHRASE_REQUIRED_PREFIX,
+                            expanded_path.display()
+                        )
+                    };
+                    return Err(msg);
+                } else {
+                    return Err(format!(
+                        "Public key authentication failed ({}): {}",
+                        expanded_path.display(),
+                        err_str
+                    ));
+                }
+            }
+        }
     } else if let Some(pass) = password {
         if let Err(pw_err) = session.userauth_password(username, pass) {
             // Fall back to keyboard-interactive only if password auth didn't time out and the
@@ -315,6 +448,8 @@ fn connect_session_with_progress(
                 return Err(format!("Password authentication failed: {}", pw_err));
             }
         }
+    } else if session.userauth_agent(username).is_ok() && session.authenticated() {
+        // Fallback: allow ssh-agent authentication when neither keyPath nor password is set
     } else {
         return Err("Authentication method missing".to_string());
     }
@@ -339,9 +474,19 @@ fn connect_session(
     username: &str,
     password: Option<&str>,
     key_path: Option<&str>,
+    passphrase: Option<&str>,
     tcp_timeout_secs: u64,
 ) -> Result<(ssh2::Session, TcpStream), String> {
-    connect_session_with_progress(host, port, username, password, key_path, tcp_timeout_secs, None)
+    connect_session_with_progress(
+        host,
+        port,
+        username,
+        password,
+        key_path,
+        passphrase,
+        tcp_timeout_secs,
+        None,
+    )
 }
 
 #[tauri::command]
@@ -354,6 +499,7 @@ pub async fn ssh_connect(
     username: String,
     password: Option<String>,
     key_path: Option<String>,
+    passphrase: Option<String>,
 ) -> Result<SshConnectResult, String> {
     let sessions_arc = state.sessions.clone();
     let fast_shells_arc = state.fast_shells.clone();
@@ -391,19 +537,26 @@ pub async fn ssh_connect(
             &username,
             password.as_deref(),
             key_path.as_deref(),
+            passphrase.as_deref(),
             10,
             Some(&progress),
         ) {
             Ok(pair) => pair,
             Err(err_msg) => {
+                let (need_passphrase, clean_err) = if let Some(stripped) = err_msg.strip_prefix(PASSPHRASE_REQUIRED_PREFIX) {
+                    (true, stripped.to_string())
+                } else {
+                    (false, err_msg)
+                };
                 emit_shell_status(
                     Some(&progress),
-                    &format!("\r\n\x1b[31m[连接失败: {}]\x1b[0m\r\n", err_msg),
+                    &format!("\r\n\x1b[31m[连接失败: {}]\x1b[0m\r\n", clean_err),
                 );
                 return Ok(SshConnectResult {
                     success: false,
-                    error: Some(err_msg),
+                    error: Some(clean_err),
                     message: None,
+                    need_passphrase,
                 });
             }
         };
@@ -416,6 +569,7 @@ pub async fn ssh_connect(
             username,
             password,
             key_path,
+            passphrase,
             tunnel_session: None,
             _tunnel_tcp: None,
             shell_session: None,
@@ -431,6 +585,7 @@ pub async fn ssh_connect(
             success: true,
             error: None,
             message: Some("Connected successfully".to_string()),
+            need_passphrase: false,
         })
     })
     .await
@@ -469,14 +624,14 @@ fn get_or_create_dedicated_session(
     is_shell: bool,
 ) -> Result<ssh2::Session, String> {
     let entry = get_session_entry(sessions_arc, id)?;
-    let (host, port, username, password, key_path, existing_session) = {
+    let (host, port, username, password, key_path, passphrase, existing_session) = {
         let ssh_session = entry.inner.lock().map_err(|e| e.to_string())?;
         if entry.closing.load(Ordering::SeqCst) {
             return Err("Session closed".to_string());
         }
         let sess = if is_shell { &ssh_session.shell_session } else { &ssh_session.tunnel_session };
         if let Some(ref s) = sess {
-            (String::new(), 0, String::new(), None, None, Some(s.clone()))
+            (String::new(), 0, String::new(), None, None, None, Some(s.clone()))
         } else {
             (
                 ssh_session.host.clone(),
@@ -484,6 +639,7 @@ fn get_or_create_dedicated_session(
                 ssh_session.username.clone(),
                 ssh_session.password.clone(),
                 ssh_session.key_path.clone(),
+                ssh_session.passphrase.clone(),
                 None
             )
         }
@@ -498,6 +654,7 @@ fn get_or_create_dedicated_session(
             &username,
             password.as_deref(),
             key_path.as_deref(),
+            passphrase.as_deref(),
             10
         )?;
         if entry.closing.load(Ordering::SeqCst) {
@@ -542,7 +699,7 @@ pub async fn ssh_open_shell(
         // If it is, return early to prevent double execution.
         // Otherwise, mark it as connecting and fetch connection parameters.
         let entry = get_session_entry(&sessions_arc, &id)?;
-        let (host, port, username, password, key_path, pending_shell) = {
+        let (host, port, username, password, key_path, passphrase, pending_shell) = {
             let mut ssh_session = entry.inner.lock().map_err(|e| e.to_string())?;
             if entry.closing.load(Ordering::SeqCst) {
                 return Err("Session closed".to_string());
@@ -565,6 +722,7 @@ pub async fn ssh_open_shell(
                 ssh_session.username.clone(),
                 ssh_session.password.clone(),
                 ssh_session.key_path.clone(),
+                ssh_session.passphrase.clone(),
                 pending,
             )
         };
@@ -586,6 +744,7 @@ pub async fn ssh_open_shell(
                 &username,
                 password.as_deref(),
                 key_path.as_deref(),
+                passphrase.as_deref(),
                 10,
                 Some(&progress),
             );
@@ -1039,13 +1198,14 @@ impl SftpSessionState {
         self.session = None;
         self._tcp = None;
 
-        let (host, port, username, password, key_path) = entry.connection_params()?;
+        let (host, port, username, password, key_path, passphrase) = entry.connection_params()?;
         let (new_session, new_tcp) = connect_session(
             &host,
             port,
             &username,
             password.as_deref(),
             key_path.as_deref(),
+            passphrase.as_deref(),
             10,
         )?;
         if entry.closing.load(Ordering::SeqCst) {
@@ -2119,4 +2279,58 @@ pub async fn ssh_stop_tunnel(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_private_key_encrypted;
+    use std::process::Command;
+
+    #[test]
+    fn detects_encrypted_and_plain_openssh_and_pem_keys() {
+        let dir = std::env::temp_dir().join(format!("fileclaw_key_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let enc_ed = dir.join("id_ed25519_enc");
+        let plain_ed = dir.join("id_ed25519_plain");
+        let enc_pem = dir.join("id_rsa_pem_enc");
+        let plain_pem = dir.join("id_rsa_pem_plain");
+
+        assert!(Command::new("ssh-keygen")
+            .args(["-t", "ed25519", "-N", "secret-pass", "-f"])
+            .arg(&enc_ed)
+            .output()
+            .unwrap()
+            .status
+            .success());
+        assert!(Command::new("ssh-keygen")
+            .args(["-t", "ed25519", "-N", "", "-f"])
+            .arg(&plain_ed)
+            .output()
+            .unwrap()
+            .status
+            .success());
+        assert!(Command::new("ssh-keygen")
+            .args(["-t", "rsa", "-b", "2048", "-m", "PEM", "-N", "secret-pass", "-f"])
+            .arg(&enc_pem)
+            .output()
+            .unwrap()
+            .status
+            .success());
+        assert!(Command::new("ssh-keygen")
+            .args(["-t", "rsa", "-b", "2048", "-m", "PEM", "-N", "", "-f"])
+            .arg(&plain_pem)
+            .output()
+            .unwrap()
+            .status
+            .success());
+
+        assert!(is_private_key_encrypted(&enc_ed), "encrypted ed25519 should be detected");
+        assert!(!is_private_key_encrypted(&plain_ed), "plain ed25519 should not be detected as encrypted");
+        assert!(is_private_key_encrypted(&enc_pem), "encrypted PEM rsa should be detected");
+        assert!(!is_private_key_encrypted(&plain_pem), "plain PEM rsa should not be detected as encrypted");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

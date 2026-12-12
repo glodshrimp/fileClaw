@@ -1,5 +1,5 @@
 import React, { createContext, useContext, useReducer, useEffect, ReactNode } from 'react';
-import { AppState, Project, OnlineSystem, Account, SSHInfo, SessionState, ProjectTrack, GlobalTodo, AISettings, AIModelConfig, TransferJob } from '../types';
+import { AppState, Project, OnlineSystem, Account, SSHInfo, SessionState, ProjectTrack, GlobalTodo, ReminderList, ReminderItem, AISettings, AIModelConfig, TransferJob } from '../types';
 
 type Action =
   | { type: 'SET_PROJECTS'; payload: Project[] }
@@ -31,6 +31,15 @@ type Action =
   | { type: 'ADD_GLOBAL_TODO'; payload: GlobalTodo }
   | { type: 'UPDATE_GLOBAL_TODO'; payload: GlobalTodo }
   | { type: 'DELETE_GLOBAL_TODO'; payload: string }
+  | { type: 'SET_REMINDER_LISTS'; payload: ReminderList[] }
+  | { type: 'ADD_REMINDER_LIST'; payload: ReminderList }
+  | { type: 'UPDATE_REMINDER_LIST'; payload: ReminderList }
+  | { type: 'DELETE_REMINDER_LIST'; payload: string }
+  | { type: 'SET_REMINDER_ITEMS'; payload: ReminderItem[] }
+  | { type: 'ADD_REMINDER_ITEM'; payload: ReminderItem }
+  | { type: 'UPDATE_REMINDER_ITEM'; payload: ReminderItem }
+  | { type: 'DELETE_REMINDER_ITEM'; payload: string }
+  | { type: 'CLEAR_COMPLETED_REMINDERS'; payload?: string }
   | { type: 'SET_AI_SETTINGS'; payload: AISettings }
   | { type: 'UPDATE_AI_SETTINGS'; payload: Partial<AISettings> }
   // Transfer job actions (keyed by sshId)
@@ -49,6 +58,8 @@ const initialState: AppState = {
   sshInfo: [],
   tracks: [],
   globalTodos: [],
+  reminderLists: [],
+  reminderItems: [],
   searchResults: [],
   sshSessions: [],
   activeSessionKey: null,
@@ -206,6 +217,68 @@ function appReducer(state: AppState, action: Action): AppState {
         ...state,
         globalTodos: state.globalTodos.filter((t) => t.id !== action.payload),
       };
+    case 'SET_REMINDER_LISTS':
+      return { ...state, reminderLists: action.payload };
+    case 'ADD_REMINDER_LIST': {
+      const exists = state.reminderLists.some((l) => l.id === action.payload.id);
+      if (exists) {
+        return {
+          ...state,
+          reminderLists: state.reminderLists.map((l) =>
+            l.id === action.payload.id ? action.payload : l
+          ),
+        };
+      }
+      return { ...state, reminderLists: [...state.reminderLists, action.payload] };
+    }
+    case 'UPDATE_REMINDER_LIST':
+      return {
+        ...state,
+        reminderLists: state.reminderLists.map((l) =>
+          l.id === action.payload.id ? action.payload : l
+        ),
+      };
+    case 'DELETE_REMINDER_LIST':
+      return {
+        ...state,
+        reminderLists: state.reminderLists.filter((l) => l.id !== action.payload),
+        reminderItems: state.reminderItems.filter((i) => i.listId !== action.payload),
+      };
+    case 'SET_REMINDER_ITEMS':
+      return { ...state, reminderItems: action.payload };
+    case 'ADD_REMINDER_ITEM': {
+      const exists = state.reminderItems.some((i) => i.id === action.payload.id);
+      if (exists) {
+        return {
+          ...state,
+          reminderItems: state.reminderItems.map((i) =>
+            i.id === action.payload.id ? action.payload : i
+          ),
+        };
+      }
+      return { ...state, reminderItems: [action.payload, ...state.reminderItems] };
+    }
+    case 'UPDATE_REMINDER_ITEM':
+      return {
+        ...state,
+        reminderItems: state.reminderItems.map((i) =>
+          i.id === action.payload.id ? action.payload : i
+        ),
+      };
+    case 'DELETE_REMINDER_ITEM':
+      return {
+        ...state,
+        reminderItems: state.reminderItems.filter((i) => i.id !== action.payload),
+      };
+    case 'CLEAR_COMPLETED_REMINDERS':
+      return {
+        ...state,
+        reminderItems: state.reminderItems.filter((i) => {
+          if (!i.completed) return true;
+          if (action.payload && i.listId !== action.payload) return true;
+          return false;
+        }),
+      };
     case 'SET_AI_SETTINGS':
       return { ...state, aiSettings: action.payload };
     case 'UPDATE_AI_SETTINGS':
@@ -315,13 +388,15 @@ export function AppProvider({ children }: { children: ReactNode }) {
 
     try {
       // @ts-ignore
-      const [projects, systems, accounts, sshInfo, tracks, globalTodos, aiSettings] = await Promise.all([
+      const [projects, systems, accounts, sshInfo, tracks, globalTodos, reminderLists, reminderItems, aiSettings] = await Promise.all([
         safeLoad('projects', window.electronAPI.getProjects(), []),
         safeLoad('systems', window.electronAPI.getSystems(), []),
         safeLoad('accounts', window.electronAPI.getAccounts(), []),
         safeLoad('sshInfo', window.electronAPI.getSSHInfo(), []),
         safeLoad('tracks', window.electronAPI.getTracks(), []),
         safeLoad('globalTodos', window.electronAPI.getGlobalTodos(), []),
+        safeLoad('reminderLists', window.electronAPI.getReminderLists(), []),
+        safeLoad('reminderItems', window.electronAPI.getReminderItems(), []),
         safeLoad('aiSettings', window.electronAPI.getAISettings(), { models: [], activeModelId: null }),
       ]);
       
@@ -331,6 +406,8 @@ export function AppProvider({ children }: { children: ReactNode }) {
       dispatch({ type: 'SET_SSH_INFO', payload: sshInfo || [] });
       dispatch({ type: 'SET_TRACKS', payload: tracks || [] });
       dispatch({ type: 'SET_GLOBAL_TODOS', payload: globalTodos || [] });
+      dispatch({ type: 'SET_REMINDER_LISTS', payload: reminderLists || [] });
+      dispatch({ type: 'SET_REMINDER_ITEMS', payload: reminderItems || [] });
       dispatch({ type: 'SET_AI_SETTINGS', payload: aiSettings || { models: [], activeModelId: null } });
     } catch (error) {
       console.error('Failed to load data in Promise.all:', error);

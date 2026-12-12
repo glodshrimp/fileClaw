@@ -50,6 +50,9 @@ async function getDb() {
       sshInfo: [],
       tracks: [],
       globalTodos: [],
+      reminderLists: [],
+      reminderItems: [],
+      remindersMigratedV2: false,
       chatSessions: [],
       aiSettings: {
         models: [],
@@ -74,6 +77,160 @@ async function getDb() {
     db.data.sshInfo = db.data.sshInfo || [];
     db.data.tracks = db.data.tracks || [];
     db.data.globalTodos = db.data.globalTodos || [];
+    db.data.reminderLists = db.data.reminderLists || [];
+    db.data.reminderItems = db.data.reminderItems || [];
+
+    // Ensure default system inbox list exists & migrate legacy tracks/globalTodos once
+    let needsMigrationWrite = false;
+    const nowIso = new Date().toISOString();
+    if (!db.data.reminderLists.some((l: any) => l.id === 'inbox')) {
+      db.data.reminderLists.unshift({
+        id: 'inbox',
+        name: '日常事项',
+        color: 'blue',
+        icon: 'inbox',
+        description: '每日工作记录与通用待办提醒',
+        isSystem: true,
+        archived: false,
+        sortOrder: 0,
+        createdAt: nowIso,
+        updatedAt: nowIso,
+      });
+      needsMigrationWrite = true;
+    }
+
+    if (!db.data.remindersMigratedV2) {
+      const existingItemIds = new Set((db.data.reminderItems || []).map((i: any) => i.id));
+      const existingListIds = new Set((db.data.reminderLists || []).map((l: any) => l.id));
+
+      // Migrate globalTodos -> inbox
+      for (const todo of db.data.globalTodos) {
+        const itemId = `gtodo-${todo.id}`;
+        if (!existingItemIds.has(itemId) && todo.content) {
+          db.data.reminderItems.push({
+            id: itemId,
+            listId: 'inbox',
+            title: String(todo.content).trim(),
+            completed: Boolean(todo.completed),
+            completedAt: todo.completed ? (todo.createdAt || nowIso) : undefined,
+            repeat: 'none',
+            priority: 'none',
+            flagged: false,
+            tags: [],
+            subtasks: [],
+            createdAt: todo.createdAt || nowIso,
+            updatedAt: todo.createdAt || nowIso,
+          });
+          existingItemIds.add(itemId);
+        }
+      }
+
+      // Migrate ProjectTrack -> ReminderList + ReminderItems
+      const priorityColorMap: Record<number, string> = {
+        3: 'red',
+        2: 'orange',
+        1: 'blue',
+        0: 'green',
+      };
+      const priorityLevelMap: Record<number, 'none' | 'low' | 'medium' | 'high'> = {
+        3: 'high',
+        2: 'high',
+        1: 'medium',
+        0: 'low',
+      };
+
+      for (const track of db.data.tracks) {
+        const listId = `track-${track.id}`;
+        if (!existingListIds.has(listId) && track.name) {
+          db.data.reminderLists.push({
+            id: listId,
+            name: track.name,
+            color: priorityColorMap[track.priority] || 'cyan',
+            icon: track.projectId ? 'folder' : 'rocket',
+            projectId: track.projectId || undefined,
+            description: track.overview || '',
+            isSystem: false,
+            archived: Boolean(track.archived) || track.status === 'COMPLETED',
+            createdAt: track.createdAt || nowIso,
+            updatedAt: track.updatedAt || nowIso,
+          });
+          existingListIds.add(listId);
+        }
+
+        // Parse optional end date from timeframe "YYYY-MM-DD - YYYY-MM-DD"
+        let endDueDate: string | undefined;
+        if (typeof track.timeframe === 'string') {
+          const parts = track.timeframe.split(' - ').map((s: string) => s.trim());
+          const candidate = parts[1] || parts[0];
+          if (candidate && /^\d{4}-\d{2}-\d{2}$/.test(candidate)) {
+            endDueDate = candidate;
+          }
+        }
+
+        const trackTags = Array.isArray(track.factors)
+          ? track.factors.map((f: string) => String(f).trim()).filter(Boolean)
+          : [];
+
+        if (Array.isArray(track.todos)) {
+          for (const t of track.todos) {
+            const itemId = `ttodo-${track.id}-${t.id}`;
+            if (!existingItemIds.has(itemId) && t.content) {
+              db.data.reminderItems.push({
+                id: itemId,
+                listId,
+                title: String(t.content).trim(),
+                completed: Boolean(t.completed),
+                completedAt: t.completed ? (track.updatedAt || nowIso) : undefined,
+                dueDate: !t.completed ? endDueDate : undefined,
+                repeat: 'none',
+                priority: priorityLevelMap[track.priority] || 'none',
+                flagged: track.priority >= 3,
+                tags: trackTags,
+                subtasks: [],
+                createdAt: track.createdAt || nowIso,
+                updatedAt: track.updatedAt || nowIso,
+              });
+              existingItemIds.add(itemId);
+            }
+          }
+        }
+
+        if (Array.isArray(track.updates)) {
+          for (const u of track.updates) {
+            const itemId = `tupdate-${track.id}-${u.id}`;
+            if (!existingItemIds.has(itemId) && u.content) {
+              db.data.reminderItems.push({
+                id: itemId,
+                listId,
+                title: String(u.content).trim(),
+                notes: '历史项目进展记录',
+                completed: true,
+                completedAt: u.timestamp || track.updatedAt || nowIso,
+                repeat: 'none',
+                priority: 'none',
+                flagged: false,
+                tags: trackTags,
+                subtasks: [],
+                createdAt: u.timestamp || track.createdAt || nowIso,
+                updatedAt: u.timestamp || track.updatedAt || nowIso,
+              });
+              existingItemIds.add(itemId);
+            }
+          }
+        }
+      }
+
+      db.data.remindersMigratedV2 = true;
+      needsMigrationWrite = true;
+    }
+
+    if (needsMigrationWrite) {
+      try {
+        await db.write();
+      } catch (err) {
+        await logToBackend(`Failed to persist migrated reminders: ${err}`);
+      }
+    }
     db.data.chatSessions = db.data.chatSessions || [];
     db.data.aiSettings = db.data.aiSettings || { models: [], activeModelId: null };
     db.data.gitSettings = db.data.gitSettings || { gitPath: '' };
@@ -280,6 +437,145 @@ const electronAPI: any = {
     await db.write();
   },
 
+  // Database CRUD - ReminderLists & ReminderItems
+  getReminderLists: async () => {
+    const db = await getDb();
+    return db.data.reminderLists || [];
+  },
+  addReminderList: async (list: any) => {
+    const db = await getDb();
+    const now = new Date().toISOString();
+    const newList = {
+      id: list.id || `list-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      name: list.name || '未命名列表',
+      color: list.color || 'blue',
+      icon: list.icon || 'list',
+      projectId: list.projectId || undefined,
+      description: list.description || '',
+      isSystem: Boolean(list.isSystem),
+      archived: Boolean(list.archived),
+      sortOrder: typeof list.sortOrder === 'number' ? list.sortOrder : db.data.reminderLists.length,
+      createdAt: list.createdAt || now,
+      updatedAt: now,
+    };
+    db.data.reminderLists.push(newList);
+    await db.write();
+    return newList;
+  },
+  updateReminderList: async (id: string, list: any) => {
+    const db = await getDb();
+    const now = new Date().toISOString();
+    let updatedList: any = null;
+    db.data.reminderLists = db.data.reminderLists.map((l: any) => {
+      if (l.id === id) {
+        updatedList = { ...l, ...list, id, updatedAt: now };
+        return updatedList;
+      }
+      return l;
+    });
+    await db.write();
+    return updatedList;
+  },
+  deleteReminderList: async (id: string) => {
+    if (id === 'inbox') return; // Protect system inbox
+    const db = await getDb();
+    db.data.reminderLists = db.data.reminderLists.filter((l: any) => l.id !== id);
+    db.data.reminderItems = db.data.reminderItems.filter((item: any) => item.listId !== id);
+    await db.write();
+  },
+
+  getReminderItems: async () => {
+    const db = await getDb();
+    return db.data.reminderItems || [];
+  },
+  addReminderItem: async (item: any) => {
+    const db = await getDb();
+    const now = new Date().toISOString();
+    const newItem = {
+      id: item.id || `rem-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      listId: item.listId || 'inbox',
+      title: item.title || '',
+      notes: item.notes || '',
+      url: item.url || '',
+      completed: Boolean(item.completed),
+      completedAt: item.completed ? (item.completedAt || now) : undefined,
+      dueDate: item.dueDate || undefined,
+      dueTime: item.dueTime || undefined,
+      snoozedUntil: item.snoozedUntil || undefined,
+      lastNotifiedKey: item.lastNotifiedKey || undefined,
+      repeat: item.repeat || 'none',
+      priority: item.priority || 'none',
+      flagged: Boolean(item.flagged),
+      tags: Array.isArray(item.tags) ? item.tags : [],
+      subtasks: Array.isArray(item.subtasks) ? item.subtasks : [],
+      createdAt: item.createdAt || now,
+      updatedAt: now,
+    };
+    db.data.reminderItems.unshift(newItem);
+    await db.write();
+    return newItem;
+  },
+  updateReminderItem: async (id: string, item: any) => {
+    const db = await getDb();
+    const now = new Date().toISOString();
+    let updatedItem: any = null;
+    db.data.reminderItems = db.data.reminderItems.map((existing: any) => {
+      if (existing.id === id) {
+        updatedItem = { ...existing, ...item, id, updatedAt: now };
+        return updatedItem;
+      }
+      return existing;
+    });
+    await db.write();
+    return updatedItem;
+  },
+  deleteReminderItem: async (id: string) => {
+    const db = await getDb();
+    db.data.reminderItems = db.data.reminderItems.filter((i: any) => i.id !== id);
+    await db.write();
+  },
+  clearCompletedReminders: async (listId?: string) => {
+    const db = await getDb();
+    db.data.reminderItems = db.data.reminderItems.filter((i: any) => {
+      if (!i.completed) return true;
+      if (listId && i.listId !== listId) return true;
+      return false;
+    });
+    await db.write();
+  },
+
+  sendSystemNotification: async (title: string, body: string, subtitle?: string) => {
+    let sentNative = false;
+    try {
+      await invoke('send_system_notification', {
+        title,
+        body,
+        subtitle: subtitle || null,
+      });
+      sentNative = true;
+    } catch {
+      // Fallback to Web Notification API if Rust command is unavailable
+    }
+
+    if (!sentNative && typeof window !== 'undefined' && 'Notification' in window) {
+      try {
+        if (Notification.permission === 'granted') {
+          new Notification(subtitle ? `${title} · ${subtitle}` : title, { body });
+          sentNative = true;
+        } else if (Notification.permission !== 'denied') {
+          const perm = await Notification.requestPermission();
+          if (perm === 'granted') {
+            new Notification(subtitle ? `${title} · ${subtitle}` : title, { body });
+            sentNative = true;
+          }
+        }
+      } catch {
+        // Ignore Web Notification errors
+      }
+    }
+    return sentNative;
+  },
+
   // Chat sessions
   getChatSessions: async () => {
     const db = await getDb();
@@ -466,6 +762,7 @@ const electronAPI: any = {
       username: options.username,
       password: options.password || null,
       keyPath: options.keyPath || null,
+      passphrase: options.passphrase || null,
     });
     return res;
   },
@@ -618,6 +915,21 @@ const electronAPI: any = {
             ? `本地终端 (${s.cwd || '~'})`
             : `${s.username}@${s.host}`;
         results.push({ type: 'ssh', id: s.id, title: s.name, description: desc, data: s });
+      }
+    });
+
+    // Search Reminders
+    (db.data.reminderItems || []).forEach((r: any) => {
+      const targetStr = `${r.title || ''} ${r.notes || ''} ${(r.tags || []).join(' ')}`.toLowerCase();
+      if (targetStr.includes(kw)) {
+        const list = (db.data.reminderLists || []).find((l: any) => l.id === r.listId);
+        results.push({
+          type: 'reminder',
+          id: r.id,
+          title: r.title,
+          description: `${list?.name || '提醒事项'}${r.dueDate ? ` · ${r.dueDate}` : ''}`,
+          data: r,
+        });
       }
     });
 

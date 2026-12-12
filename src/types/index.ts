@@ -67,6 +67,7 @@ export interface SSHInfo {
   port: number;
   username: string;
   keyPath?: string;
+  passphrase?: string;
   password?: string;
   // Serial protocol fields
   serialPort?: string;
@@ -88,11 +89,11 @@ export interface SSHInfo {
 }
 
 export interface SearchResult {
-  type: 'project' | 'system' | 'account' | 'ssh';
+  type: 'project' | 'system' | 'account' | 'ssh' | 'reminder';
   id: string;
   title: string;
   description: string;
-  data: Project | OnlineSystem | Account | SSHInfo;
+  data: Project | OnlineSystem | Account | SSHInfo | ReminderItem;
 }
 
 export interface SessionState {
@@ -150,6 +151,75 @@ export interface GlobalTodo {
   createdAt: string;
 }
 
+export type ReminderColor =
+  | 'blue'
+  | 'red'
+  | 'orange'
+  | 'amber'
+  | 'green'
+  | 'cyan'
+  | 'purple'
+  | 'pink'
+  | 'slate';
+
+export type ReminderPriority = 'none' | 'low' | 'medium' | 'high';
+export type ReminderRepeat = 'none' | 'daily' | 'weekdays' | 'weekly' | 'monthly';
+export type ReminderListIcon =
+  | 'inbox'
+  | 'list'
+  | 'folder'
+  | 'code'
+  | 'server'
+  | 'rocket'
+  | 'briefcase'
+  | 'star'
+  | 'terminal';
+
+export interface ReminderSubtask {
+  id: string;
+  title: string;
+  completed: boolean;
+}
+
+export interface ReminderList {
+  id: string;
+  name: string;
+  color: ReminderColor;
+  icon?: ReminderListIcon;
+  projectId?: string;
+  description?: string;
+  isSystem?: boolean;
+  archived?: boolean;
+  sortOrder?: number;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface ReminderItem {
+  id: string;
+  listId: string;
+  title: string;
+  notes?: string;
+  url?: string;
+  completed: boolean;
+  completedAt?: string;
+  /** Local calendar date in YYYY-MM-DD format */
+  dueDate?: string;
+  /** Local wall-clock time in HH:mm format */
+  dueTime?: string;
+  /** ISO timestamp when snoozed */
+  snoozedUntil?: string;
+  /** Deduplication key for fired notifications */
+  lastNotifiedKey?: string;
+  repeat: ReminderRepeat;
+  priority: ReminderPriority;
+  flagged: boolean;
+  tags: string[];
+  subtasks: ReminderSubtask[];
+  createdAt: string;
+  updatedAt: string;
+}
+
 export type AIProvider = 'openrouter' | 'nvidia' | 'custom' | 'gemini';
 
 export interface AIModelConfig {
@@ -174,6 +244,8 @@ export interface AppState {
   sshInfo: SSHInfo[];
   tracks: ProjectTrack[];
   globalTodos: GlobalTodo[];
+  reminderLists: ReminderList[];
+  reminderItems: ReminderItem[];
   searchResults: SearchResult[];
   sshSessions: SessionState[];
   activeSessionKey: string | null;
@@ -219,8 +291,20 @@ declare global {
       updateGlobalTodo: (id: string, todo: Partial<GlobalTodo>) => Promise<void>;
       deleteGlobalTodo: (id: string) => Promise<void>;
 
+      // 提醒事项 / 项目追踪 V2
+      getReminderLists: () => Promise<ReminderList[]>;
+      addReminderList: (list: Partial<ReminderList>) => Promise<ReminderList>;
+      updateReminderList: (id: string, list: Partial<ReminderList>) => Promise<ReminderList>;
+      deleteReminderList: (id: string) => Promise<void>;
+      getReminderItems: () => Promise<ReminderItem[]>;
+      addReminderItem: (item: Partial<ReminderItem>) => Promise<ReminderItem>;
+      updateReminderItem: (id: string, item: Partial<ReminderItem>) => Promise<ReminderItem>;
+      deleteReminderItem: (id: string) => Promise<void>;
+      clearCompletedReminders: (listId?: string) => Promise<void>;
+      sendSystemNotification: (title: string, body: string, subtitle?: string) => Promise<boolean>;
+
       // SSH Terminal & SFTP
-      sshConnect: (id: string, options: any) => Promise<{success: boolean, error?: string, message?: string}>;
+      sshConnect: (id: string, options: any) => Promise<{success: boolean, error?: string, message?: string, needPassphrase?: boolean}>;
       sshDisconnect: (id: string) => Promise<void>;
       sshWrite: (id: string, data: string) => Promise<void>;
       sshResize: (id: string, cols: number, rows: number) => Promise<void>;
