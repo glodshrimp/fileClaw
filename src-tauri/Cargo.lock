@@ -981,7 +981,7 @@ dependencies = [
 
 [[package]]
 name = "fileclaw-app"
-version = "0.2.9"
+version = "1.0.0"
 dependencies = [
  "base64 0.21.7",
  "core-foundation 0.10.1",

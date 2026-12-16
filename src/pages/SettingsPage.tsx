@@ -11,6 +11,7 @@ import { AIProvider, AIModelConfig } from '../types';
 import DeleteConfirmModal from '../components/DeleteConfirmModal';
 import { SyncSettingsPanel } from '../components/sync/SyncSettingsPanel';
 import { copyToClipboard } from '../utils/copy';
+import packageJson from '../../package.json';
 
 // ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 // Provider 元信息
@@ -1120,7 +1121,7 @@ const SettingsPage: React.FC = () => {
                 <div className="divide-y divide-border/40 text-xs">
                   {[
                     ['应用名称', 'FileClaw (项目管理工具)'],
-                    ['版本号', '2.0.0 (Tauri 2 迁移版)'],
+                    ['版本号', `v${packageJson.version} (Tauri 2)`],
                     ['核心后端', 'Tauri v2.0 + Rust Engine'],
                     ['终端引擎', 'portable-pty + xterm.js (多路复用)'],
                     ['渲染框架', 'React v19.0 + TypeScript'],
