@@ -4,6 +4,7 @@ mod git;
 mod pty;
 mod serial;
 mod ssh;
+mod sync;
 
 use tauri::Manager;
 
@@ -85,6 +86,11 @@ pub fn run() {
             db::save_db_data,
             db::get_db_path,
             db::print_frontend_log,
+            
+            // Sync Commands
+            sync::get_sync_config,
+            sync::save_sync_config,
+            sync::github_api_request,
             
             // FS Commands
             fs::local_list_dir,

@@ -1,13 +1,15 @@
 import React, { useState, useEffect } from 'react';
+import { useSearchParams } from 'react-router-dom';
 import {
   Download, Upload, Database, RefreshCw, Info, Palette, Sun, Moon, Bot,
   Cpu, Globe, Server, Plus, Edit2, Trash2, Check, X, Key, Eye, EyeOff, Sparkles,
-  Copy, AlertTriangle, GitBranch
+  Copy, AlertTriangle, GitBranch, Cloud
 } from 'lucide-react';
 import { useApp } from '../contexts/AppContext';
 import { useTheme } from '../contexts/ThemeContext';
 import { AIProvider, AIModelConfig } from '../types';
 import DeleteConfirmModal from '../components/DeleteConfirmModal';
+import { SyncSettingsPanel } from '../components/sync/SyncSettingsPanel';
 import { copyToClipboard } from '../utils/copy';
 
 // ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
@@ -250,7 +252,21 @@ const ModelModal: React.FC<ModelModalProps> = ({ editing, defaultProvider, onSav
 const SettingsPage: React.FC = () => {
   const { theme, setTheme } = useTheme();
   const { state, dispatch } = useApp();
-  const [activeTab, setActiveTab] = useState<'preference' | 'ai' | 'git' | 'data' | 'about'>('preference');
+  const [searchParams] = useSearchParams();
+  const [activeTab, setActiveTab] = useState<'preference' | 'ai' | 'sync' | 'git' | 'data' | 'about'>(() => {
+    const t = searchParams.get('tab');
+    if (t === 'sync' || t === 'ai' || t === 'git' || t === 'data' || t === 'about' || t === 'preference') {
+      return t;
+    }
+    return 'preference';
+  });
+
+  useEffect(() => {
+    const t = searchParams.get('tab');
+    if (t === 'sync' || t === 'ai' || t === 'git' || t === 'data' || t === 'about' || t === 'preference') {
+      setActiveTab(t);
+    }
+  }, [searchParams]);
 
   const [termFontSize, setTermFontSize] = useState(() => parseInt(localStorage.getItem('termFontSize') || '14', 10));
   const [termFontFamily, setTermFontFamily] = useState(() => localStorage.getItem('termFontFamily') || 'Consolas, "Fira Code", monospace');
@@ -522,6 +538,17 @@ const SettingsPage: React.FC = () => {
           >
             <Bot className="w-4 h-4" />
             <span>AI 模型配置</span>
+          </button>
+          <button
+            onClick={() => setActiveTab('sync')}
+            className={`flex items-center gap-2.5 px-4 py-2.5 rounded-xl text-sm font-semibold transition-all whitespace-nowrap md:w-full ${
+              activeTab === 'sync'
+                ? 'bg-primary text-white shadow-md shadow-primary/20'
+                : 'text-text-secondary hover:text-text-primary hover:bg-background-tertiary/60'
+            }`}
+          >
+            <Cloud className="w-4 h-4" />
+            <span>多端云同步</span>
           </button>
           <button
             onClick={() => setActiveTab('data')}
@@ -882,6 +909,9 @@ const SettingsPage: React.FC = () => {
             </div>
           )}
 
+          {/* 多端云同步 */}
+          {activeTab === 'sync' && <SyncSettingsPanel />}
+
           {/* 数据与安全 */}
           {activeTab === 'data' && (
             <div className="space-y-6 animate-in fade-in slide-in-from-left-4 duration-200">
@@ -905,7 +935,9 @@ const SettingsPage: React.FC = () => {
                 </div>
                 <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2">
                   <div className="flex-1 font-mono text-xs bg-background p-2.5 rounded-lg border border-border break-all select-all">
-                    {dbPath ? `${dbPath}\\data.json` : '正在读取路径...'}
+                    {dbPath
+                      ? `${dbPath}${window.electronAPI?.platform === 'win32' ? '\\' : '/'}data.json`
+                      : '正在读取路径...'}
                   </div>
                   <div className="flex gap-2 flex-shrink-0">
                     <button

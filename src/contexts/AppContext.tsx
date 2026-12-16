@@ -369,6 +369,13 @@ export function AppProvider({ children }: { children: ReactNode }) {
   useEffect(() => {
     // 加载初始数据
     loadData();
+    const handleSyncApplied = () => {
+      loadData();
+    };
+    window.addEventListener('fileclaw-sync-applied', handleSyncApplied);
+    return () => {
+      window.removeEventListener('fileclaw-sync-applied', handleSyncApplied);
+    };
   }, []);
 
   const loadData = async () => {

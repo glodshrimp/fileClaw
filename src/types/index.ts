@@ -1,3 +1,9 @@
+export interface DeviceProjectPath {
+  path: string;
+  codePath?: string;
+  updatedAt?: string;
+}
+
 export interface Project {
   id: string;
   name: string;
@@ -5,6 +11,7 @@ export interface Project {
   description: string;
   tags: string[];
   codePath?: string; // Independent code directory
+  devicePaths?: Record<string, DeviceProjectPath>;
   createdAt: string;
   updatedAt: string;
 }
@@ -59,6 +66,14 @@ export interface SerialPortDevice {
   isSystem?: boolean;
 }
 
+export interface DeviceSSHOverride {
+  keyPath?: string;
+  cwd?: string;
+  shell?: string;
+  serialPort?: string;
+  updatedAt?: string;
+}
+
 export interface SSHInfo {
   id: string;
   name: string;
@@ -81,6 +96,7 @@ export interface SSHInfo {
   // Local protocol fields
   cwd?: string;
   shell?: string;
+  deviceOverrides?: Record<string, DeviceSSHOverride>;
   description: string;
   group?: string;
   tunnels?: SSHTunnel[];
@@ -229,6 +245,60 @@ export interface AIModelConfig {
   apiKey: string;
   model: string;         // 模型标识符，如 google/gemini-2.0-flash-001
   baseURL?: string;      // 可选，自定义提供商或覆盖默认端点
+  updatedAt?: string;
+}
+
+export type SyncGithubMode = 'gist' | 'repo';
+
+export interface SyncConfig {
+  deviceId: string;
+  deviceName: string;
+  enabled: boolean;
+  autoSync: boolean;
+  mode: SyncGithubMode;
+  githubToken: string;
+  githubUser?: string;
+  gistId?: string;
+  repoOwner?: string;
+  repoName?: string;
+  repoBranch?: string;
+  repoPath?: string;
+  masterPassword: string;
+  proxy?: string;
+  syncAiModels?: boolean;
+  lastSyncAt?: string;
+  lastRemoteSha?: string;
+  lastEtag?: string;
+  lastPushedByDevice?: string;
+}
+
+export interface SyncRevisionItem {
+  id: string;
+  committedAt: string;
+  message?: string;
+  author?: string;
+}
+
+export interface SyncRunResult {
+  success: boolean;
+  skippedNotModified?: boolean;
+  summary: string;
+  timestamp: string;
+  error?: string;
+}
+
+export interface SyncVaultPayload {
+  schemaVersion: number;
+  exportedAt: string;
+  projects: Project[];
+  systems: OnlineSystem[];
+  accounts: Account[];
+  sshInfo: SSHInfo[];
+  reminderLists: ReminderList[];
+  reminderItems: ReminderItem[];
+  aiModels?: AIModelConfig[];
+  activeModelId?: string | null;
+  tombstones: Record<string, string>;
 }
 
 export interface AISettings {
@@ -467,6 +537,13 @@ declare global {
       getGitSettings: () => Promise<{ gitPath: string }>;
       updateGitSettings: (settings: { gitPath: string }) => Promise<boolean>;
       testGitPath: (path: string) => Promise<string>;
+
+      // 多端 GitHub 同步
+      getSyncConfig: () => Promise<SyncConfig>;
+      saveSyncConfig: (config: Partial<SyncConfig>) => Promise<SyncConfig>;
+      buildLocalSyncPayload: () => Promise<SyncVaultPayload>;
+      applyMergedSyncPayload: (merged: SyncVaultPayload) => Promise<void>;
+      onLocalDataMutated: (callback: () => void) => () => void;
 
       // 插件系统与系统层
       platform: string;

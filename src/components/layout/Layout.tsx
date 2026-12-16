@@ -8,6 +8,7 @@ import ChatPage from '../../pages/ChatPage/index';
 import { ToastViewport } from '../ui/ToastViewport';
 import { GlobalConfirmModal } from '../ui/ModalDialog';
 import { ReminderMonitor } from '../reminders/ReminderMonitor';
+import { SyncDaemon } from '../sync/SyncDaemon';
 
 interface LayoutProps {
   children: ReactNode;
@@ -68,6 +69,7 @@ const Layout: React.FC<LayoutProps> = ({ children }) => {
       {/* ── Bottom: Footer ── */}
       <Footer />
       <ReminderMonitor />
+      <SyncDaemon />
       <ToastViewport />
       <GlobalConfirmModal />
     </div>

@@ -6,6 +6,7 @@ import { useApp } from '../contexts/AppContext';
 import { Project } from '../types';
 import DeleteConfirmModal from '../components/DeleteConfirmModal';
 import { useWorkspaceStore } from '../contexts/useWorkspaceStore';
+import { toast } from '../contexts/useToastStore';
 
 const ProjectsPage: React.FC = () => {
   const navigate = useNavigate();
@@ -23,9 +24,48 @@ const ProjectsPage: React.FC = () => {
     codePath: '',
   });
 
-  const handleOpenProject = (path: string) => {
+  const handleOpenProject = async (project: Project) => {
+    if (!project.path) {
+      const bound = await handleBindLocalPath(project);
+      if (!bound) return;
+      // @ts-ignore
+      window.electronAPI?.openDirectory(bound.path);
+      return;
+    }
     // @ts-ignore
-    window.electronAPI?.openDirectory(path);
+    window.electronAPI?.openDirectory(project.path);
+  };
+
+  const handleEnterWorkspace = async (project: Project) => {
+    if (!project.path) {
+      const bound = await handleBindLocalPath(project);
+      if (!bound) return;
+      useWorkspaceStore.getState().setCurrentProject(bound);
+      navigate(`/workspace/${bound.id}`);
+      return;
+    }
+    navigate(`/workspace/${project.id}`);
+  };
+
+  const handleBindLocalPath = async (project: Project): Promise<Project | null> => {
+    try {
+      // @ts-ignore
+      const selectedPath = await window.electronAPI?.selectDirectory();
+      if (!selectedPath) return null;
+      const updatedProject: Project = {
+        ...project,
+        path: selectedPath,
+        updatedAt: new Date().toISOString(),
+      };
+      // @ts-ignore
+      await window.electronAPI?.updateProject(project.id, updatedProject);
+      dispatch({ type: 'UPDATE_PROJECT', payload: updatedProject });
+      toast.success('已绑定本机项目目录', `${project.name} → ${selectedPath}`);
+      return updatedProject;
+    } catch (err) {
+      console.error('Failed to bind local path:', err);
+      return null;
+    }
   };
 
   const handleCopyPath = (path: string) => {
@@ -178,23 +218,33 @@ const ProjectsPage: React.FC = () => {
                   </div>
                   <p className="text-text-secondary mb-3 break-words line-clamp-2">{project.description}</p>
                   <div className="flex flex-wrap items-center gap-2 text-sm text-text-tertiary">
-                    <span className="font-mono bg-background-secondary dark:bg-background-tertiary/30 border border-border px-2 py-0.5 rounded text-xs truncate max-w-full">
-                      {project.path}
-                    </span>
+                    {project.path ? (
+                      <span className="font-mono bg-background-secondary dark:bg-background-tertiary/30 border border-border px-2 py-0.5 rounded text-xs truncate max-w-full">
+                        {project.path}
+                      </span>
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={() => handleBindLocalPath(project)}
+                        className="font-mono bg-amber-500/10 hover:bg-amber-500/20 text-amber-600 dark:text-amber-400 border border-amber-500/30 px-2 py-0.5 rounded text-xs cursor-pointer transition-colors"
+                      >
+                        未绑定本机目录 · 点击定位
+                      </button>
+                    )}
                     <span className="hidden xl:inline">•</span>
                     <span className="whitespace-nowrap">更新于 {new Date(project.updatedAt).toLocaleDateString()}</span>
                   </div>
                 </div>
                 <div className="flex flex-wrap items-center gap-2 flex-shrink-0 w-full xl:w-auto justify-end">
                   <button
-                    onClick={() => navigate(`/workspace/${project.id}`)}
+                    onClick={() => handleEnterWorkspace(project)}
                     className="p-2 hover-gradient-primary rounded-lg text-primary"
                     title="进入开发工作区"
                   >
                     <Code className="w-4 h-4" />
                   </button>
                   <button
-                    onClick={() => handleOpenProject(project.path)}
+                    onClick={() => handleOpenProject(project)}
                     className="p-2 hover-gradient-primary rounded-lg text-text-secondary"
                     title="打开目录"
                   >

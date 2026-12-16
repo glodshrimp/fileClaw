@@ -6,6 +6,13 @@ import { createOpenAI } from '@ai-sdk/openai';
 import { generateText, tool, stepCountIs } from 'ai';
 import { getCurrentWindow } from '@tauri-apps/api/window';
 import { z } from 'zod';
+import {
+  hydrateProjectForDevice,
+  hydrateSSHForDevice,
+  stampProjectForDevice,
+  stampSSHForDevice,
+} from './sync/mergeEngine';
+import type { SyncConfig, SyncVaultPayload } from './types';
 
 // Helper to log to Tauri terminal
 async function logToBackend(msg: string) {
@@ -18,6 +25,96 @@ async function logToBackend(msg: string) {
 
 // Initialize lowdb on the frontend
 let db: Low<any>;
+let syncConfigCache: SyncConfig | null = null;
+const localMutationListeners = new Set<() => void>();
+
+function notifyLocalMutation() {
+  localMutationListeners.forEach((cb) => {
+    try {
+      cb();
+    } catch (err) {
+      console.error('localMutation listener error:', err);
+    }
+  });
+}
+
+function getRuntimePlatform(): 'win32' | 'darwin' | 'linux' {
+  if (navigator.userAgent.includes('Windows')) return 'win32';
+  if (navigator.userAgent.includes('Mac')) return 'darwin';
+  return 'linux';
+}
+
+function getDefaultDeviceName(platform: string): string {
+  if (platform === 'darwin') return 'macOS 设备';
+  if (platform === 'win32') return 'Windows 设备';
+  return 'Linux 设备';
+}
+
+async function ensureSyncConfig(): Promise<SyncConfig> {
+  if (syncConfigCache) return syncConfigCache;
+
+  const platform = getRuntimePlatform();
+  let rawObj: any = {};
+  try {
+    const rawStr = await invoke<string>('get_sync_config');
+    if (rawStr && rawStr.trim()) {
+      rawObj = JSON.parse(rawStr);
+    }
+  } catch (err) {
+    await logToBackend(`ensureSyncConfig read failed: ${err}`);
+  }
+
+  let needsSave = false;
+  let deviceId = rawObj.deviceId;
+  if (!deviceId || typeof deviceId !== 'string') {
+    const rand = Math.random().toString(36).slice(2, 8);
+    deviceId = `dev-${platform === 'darwin' ? 'mac' : platform === 'win32' ? 'win' : 'lnx'}-${rand}`;
+    needsSave = true;
+  }
+
+  const config: SyncConfig = {
+    deviceId,
+    deviceName: rawObj.deviceName || getDefaultDeviceName(platform),
+    enabled: Boolean(rawObj.enabled),
+    autoSync: rawObj.autoSync !== undefined ? Boolean(rawObj.autoSync) : true,
+    mode: rawObj.mode === 'repo' ? 'repo' : 'gist',
+    githubToken: decryptString(rawObj.githubToken || ''),
+    githubUser: rawObj.githubUser || '',
+    gistId: rawObj.gistId || '',
+    repoOwner: rawObj.repoOwner || '',
+    repoName: rawObj.repoName || '',
+    repoBranch: rawObj.repoBranch || 'main',
+    repoPath: rawObj.repoPath || 'fileclaw-vault.enc.json',
+    masterPassword: decryptString(rawObj.masterPassword || ''),
+    proxy: rawObj.proxy || '',
+    syncAiModels: rawObj.syncAiModels !== undefined ? Boolean(rawObj.syncAiModels) : true,
+    lastSyncAt: rawObj.lastSyncAt || undefined,
+    lastRemoteSha: rawObj.lastRemoteSha || undefined,
+    lastEtag: rawObj.lastEtag || undefined,
+    lastPushedByDevice: rawObj.lastPushedByDevice || undefined,
+  };
+
+  syncConfigCache = config;
+  if (needsSave) {
+    await persistSyncConfig(config);
+  }
+  return syncConfigCache;
+}
+
+async function persistSyncConfig(config: SyncConfig): Promise<SyncConfig> {
+  syncConfigCache = config;
+  const serialized = JSON.stringify(
+    {
+      ...config,
+      githubToken: encryptString(config.githubToken || ''),
+      masterPassword: encryptString(config.masterPassword || ''),
+    },
+    null,
+    2
+  );
+  await invoke('save_sync_config', { data: serialized });
+  return config;
+}
 
 // Tools confirmation states
 let confirmCallback: ((data: { toolId: string; toolName: string; args: any }) => void) | null = null;
@@ -53,6 +150,7 @@ async function getDb() {
       reminderLists: [],
       reminderItems: [],
       remindersMigratedV2: false,
+      tombstones: {},
       chatSessions: [],
       aiSettings: {
         models: [],
@@ -79,6 +177,10 @@ async function getDb() {
     db.data.globalTodos = db.data.globalTodos || [];
     db.data.reminderLists = db.data.reminderLists || [];
     db.data.reminderItems = db.data.reminderItems || [];
+    db.data.tombstones = db.data.tombstones || {};
+
+    const syncCfg = await ensureSyncConfig();
+    const runtimePlatform = getRuntimePlatform();
 
     // Ensure default system inbox list exists & migrate legacy tracks/globalTodos once
     let needsMigrationWrite = false;
@@ -231,6 +333,31 @@ async function getDb() {
         await logToBackend(`Failed to persist migrated reminders: ${err}`);
       }
     }
+
+    // Hydrate project devicePaths & SSH deviceOverrides for this machine
+    let hydratedDirty = false;
+    db.data.projects = (db.data.projects || []).map((p: any) => {
+      const next = hydrateProjectForDevice(p, syncCfg.deviceId, runtimePlatform);
+      if (JSON.stringify(next.devicePaths || {}) !== JSON.stringify(p.devicePaths || {})) {
+        hydratedDirty = true;
+      }
+      return next;
+    });
+    db.data.sshInfo = (db.data.sshInfo || []).map((s: any) => {
+      const next = hydrateSSHForDevice(s, syncCfg.deviceId, runtimePlatform);
+      if (JSON.stringify(next.deviceOverrides || {}) !== JSON.stringify(s.deviceOverrides || {})) {
+        hydratedDirty = true;
+      }
+      return next;
+    });
+    if (hydratedDirty) {
+      try {
+        await db.write();
+      } catch (err) {
+        await logToBackend(`Failed to persist hydrated device paths: ${err}`);
+      }
+    }
+
     db.data.chatSessions = db.data.chatSessions || [];
     db.data.aiSettings = db.data.aiSettings || { models: [], activeModelId: null };
     db.data.gitSettings = db.data.gitSettings || { gitPath: '' };
@@ -284,22 +411,45 @@ const electronAPI: any = {
   // Database CRUD - Projects
   getProjects: async () => {
     const db = await getDb();
-    return db.data.projects;
+    const cfg = await ensureSyncConfig();
+    const plat = getRuntimePlatform();
+    return (db.data.projects || []).map((p: any) => hydrateProjectForDevice(p, cfg.deviceId, plat));
   },
   addProject: async (project: any) => {
     const db = await getDb();
-    db.data.projects.push(project);
+    const cfg = await ensureSyncConfig();
+    const now = new Date().toISOString();
+    const stamped = stampProjectForDevice({ ...project, createdAt: project.createdAt || now, updatedAt: now }, cfg.deviceId);
+    db.data.projects.push(stamped);
+    if (db.data.tombstones) delete db.data.tombstones[`project:${stamped.id}`];
     await db.write();
+    notifyLocalMutation();
   },
   updateProject: async (id: string, project: any) => {
     const db = await getDb();
-    db.data.projects = db.data.projects.map((p: any) => p.id === id ? project : p);
+    const cfg = await ensureSyncConfig();
+    const now = new Date().toISOString();
+    const existing = db.data.projects.find((p: any) => p.id === id);
+    const mergedProj = {
+      ...(existing || {}),
+      ...project,
+      id,
+      devicePaths: { ...(existing?.devicePaths || {}), ...(project?.devicePaths || {}) },
+      updatedAt: now,
+    };
+    const stamped = stampProjectForDevice(mergedProj, cfg.deviceId);
+    db.data.projects = db.data.projects.map((p: any) => (p.id === id ? stamped : p));
+    if (db.data.tombstones) delete db.data.tombstones[`project:${id}`];
     await db.write();
+    notifyLocalMutation();
   },
   deleteProject: async (id: string) => {
     const db = await getDb();
     db.data.projects = db.data.projects.filter((p: any) => p.id !== id);
+    db.data.tombstones = db.data.tombstones || {};
+    db.data.tombstones[`project:${id}`] = new Date().toISOString();
     await db.write();
+    notifyLocalMutation();
   },
 
   // Database CRUD - Systems
@@ -309,23 +459,33 @@ const electronAPI: any = {
   },
   addSystem: async (system: any) => {
     const db = await getDb();
-    const idx = db.data.systems.findIndex((s: any) => s.id === system.id);
+    const now = new Date().toISOString();
+    const nextSys = { ...system, createdAt: system.createdAt || now, updatedAt: now };
+    const idx = db.data.systems.findIndex((s: any) => s.id === nextSys.id);
     if (idx >= 0) {
-      db.data.systems[idx] = system;
+      db.data.systems[idx] = nextSys;
     } else {
-      db.data.systems.push(system);
+      db.data.systems.push(nextSys);
     }
+    if (db.data.tombstones) delete db.data.tombstones[`system:${nextSys.id}`];
     await db.write();
+    notifyLocalMutation();
   },
   updateSystem: async (id: string, system: any) => {
     const db = await getDb();
-    db.data.systems = db.data.systems.map((s: any) => s.id === id ? system : s);
+    const now = new Date().toISOString();
+    db.data.systems = db.data.systems.map((s: any) => (s.id === id ? { ...s, ...system, id, updatedAt: now } : s));
+    if (db.data.tombstones) delete db.data.tombstones[`system:${id}`];
     await db.write();
+    notifyLocalMutation();
   },
   deleteSystem: async (id: string) => {
     const db = await getDb();
     db.data.systems = db.data.systems.filter((s: any) => s.id !== id);
+    db.data.tombstones = db.data.tombstones || {};
+    db.data.tombstones[`system:${id}`] = new Date().toISOString();
     await db.write();
+    notifyLocalMutation();
   },
 
   // Database CRUD - Accounts
@@ -335,50 +495,98 @@ const electronAPI: any = {
   },
   addAccount: async (account: any) => {
     const db = await getDb();
-    const encrypted = { ...account, password: encryptString(account.password) };
+    const now = new Date().toISOString();
+    const encrypted = {
+      ...account,
+      createdAt: account.createdAt || now,
+      updatedAt: now,
+      password: encryptString(account.password),
+    };
     const idx = db.data.accounts.findIndex((a: any) => a.id === account.id);
     if (idx >= 0) {
       db.data.accounts[idx] = encrypted;
     } else {
       db.data.accounts.push(encrypted);
     }
+    if (db.data.tombstones) delete db.data.tombstones[`account:${account.id}`];
     await db.write();
+    notifyLocalMutation();
   },
   updateAccount: async (id: string, account: any) => {
     const db = await getDb();
-    const encrypted = { ...account, password: encryptString(account.password) };
-    db.data.accounts = db.data.accounts.map((a: any) => a.id === id ? encrypted : a);
+    const now = new Date().toISOString();
+    const encrypted = {
+      ...account,
+      id,
+      updatedAt: now,
+      password: encryptString(account.password),
+    };
+    db.data.accounts = db.data.accounts.map((a: any) => (a.id === id ? encrypted : a));
+    if (db.data.tombstones) delete db.data.tombstones[`account:${id}`];
     await db.write();
+    notifyLocalMutation();
   },
   deleteAccount: async (id: string) => {
     const db = await getDb();
     db.data.accounts = db.data.accounts.filter((a: any) => a.id !== id);
+    db.data.tombstones = db.data.tombstones || {};
+    db.data.tombstones[`account:${id}`] = new Date().toISOString();
     await db.write();
+    notifyLocalMutation();
   },
 
   // Database CRUD - SSHInfo
   getSSHInfo: async () => {
     const db = await getDb();
-    return db.data.sshInfo.map((s: any) => ({ ...s, password: decryptString(s.password) }));
+    const cfg = await ensureSyncConfig();
+    const plat = getRuntimePlatform();
+    return (db.data.sshInfo || []).map((s: any) => ({
+      ...hydrateSSHForDevice(s, cfg.deviceId, plat),
+      password: decryptString(s.password),
+    }));
   },
   addSSHInfo: async (sshInfo: any) => {
     const db = await getDb();
-    const encrypted = { ...sshInfo, password: encryptString(sshInfo.password) };
+    const cfg = await ensureSyncConfig();
+    const now = new Date().toISOString();
+    const stamped = stampSSHForDevice(
+      { ...sshInfo, createdAt: sshInfo.createdAt || now, updatedAt: now },
+      cfg.deviceId
+    );
+    const encrypted = { ...stamped, password: encryptString(stamped.password || '') };
     db.data.sshInfo.push(encrypted);
+    if (db.data.tombstones) delete db.data.tombstones[`ssh:${stamped.id}`];
     await db.write();
-    return { ...encrypted, password: sshInfo.password };
+    notifyLocalMutation();
+    return { ...stamped, password: sshInfo.password };
   },
   updateSSHInfo: async (id: string, sshInfo: any) => {
     const db = await getDb();
-    const encrypted = { ...sshInfo, password: encryptString(sshInfo.password) };
-    db.data.sshInfo = db.data.sshInfo.map((s: any) => s.id === id ? encrypted : s);
+    const cfg = await ensureSyncConfig();
+    const now = new Date().toISOString();
+    const existing = db.data.sshInfo.find((s: any) => s.id === id);
+    const mergedSsh = {
+      ...(existing || {}),
+      ...sshInfo,
+      id,
+      deviceOverrides: { ...(existing?.deviceOverrides || {}), ...(sshInfo?.deviceOverrides || {}) },
+      updatedAt: now,
+    };
+    const stamped = stampSSHForDevice(mergedSsh, cfg.deviceId);
+    const encrypted = { ...stamped, password: encryptString(stamped.password || '') };
+    db.data.sshInfo = db.data.sshInfo.map((s: any) => (s.id === id ? encrypted : s));
+    if (db.data.tombstones) delete db.data.tombstones[`ssh:${id}`];
     await db.write();
-    return { ...encrypted, password: sshInfo.password };
+    notifyLocalMutation();
+    return { ...stamped, password: sshInfo.password };
   },
   deleteSSHInfo: async (id: string) => {
     const db = await getDb();
     db.data.sshInfo = db.data.sshInfo.filter((s: any) => s.id !== id);
+    db.data.tombstones = db.data.tombstones || {};
+    db.data.tombstones[`ssh:${id}`] = new Date().toISOString();
     await db.write();
+    notifyLocalMutation();
   },
 
   // Database CRUD - Tracks
@@ -459,7 +667,9 @@ const electronAPI: any = {
       updatedAt: now,
     };
     db.data.reminderLists.push(newList);
+    if (db.data.tombstones) delete db.data.tombstones[`reminderList:${newList.id}`];
     await db.write();
+    notifyLocalMutation();
     return newList;
   },
   updateReminderList: async (id: string, list: any) => {
@@ -473,15 +683,26 @@ const electronAPI: any = {
       }
       return l;
     });
+    if (db.data.tombstones) delete db.data.tombstones[`reminderList:${id}`];
     await db.write();
+    notifyLocalMutation();
     return updatedList;
   },
   deleteReminderList: async (id: string) => {
     if (id === 'inbox') return; // Protect system inbox
     const db = await getDb();
+    const now = new Date().toISOString();
+    db.data.tombstones = db.data.tombstones || {};
+    db.data.tombstones[`reminderList:${id}`] = now;
+    (db.data.reminderItems || []).forEach((item: any) => {
+      if (item.listId === id) {
+        db.data.tombstones[`reminderItem:${item.id}`] = now;
+      }
+    });
     db.data.reminderLists = db.data.reminderLists.filter((l: any) => l.id !== id);
     db.data.reminderItems = db.data.reminderItems.filter((item: any) => item.listId !== id);
     await db.write();
+    notifyLocalMutation();
   },
 
   getReminderItems: async () => {
@@ -512,7 +733,9 @@ const electronAPI: any = {
       updatedAt: now,
     };
     db.data.reminderItems.unshift(newItem);
+    if (db.data.tombstones) delete db.data.tombstones[`reminderItem:${newItem.id}`];
     await db.write();
+    notifyLocalMutation();
     return newItem;
   },
   updateReminderItem: async (id: string, item: any) => {
@@ -526,22 +749,31 @@ const electronAPI: any = {
       }
       return existing;
     });
+    if (db.data.tombstones) delete db.data.tombstones[`reminderItem:${id}`];
     await db.write();
+    notifyLocalMutation();
     return updatedItem;
   },
   deleteReminderItem: async (id: string) => {
     const db = await getDb();
     db.data.reminderItems = db.data.reminderItems.filter((i: any) => i.id !== id);
+    db.data.tombstones = db.data.tombstones || {};
+    db.data.tombstones[`reminderItem:${id}`] = new Date().toISOString();
     await db.write();
+    notifyLocalMutation();
   },
   clearCompletedReminders: async (listId?: string) => {
     const db = await getDb();
+    const now = new Date().toISOString();
+    db.data.tombstones = db.data.tombstones || {};
     db.data.reminderItems = db.data.reminderItems.filter((i: any) => {
       if (!i.completed) return true;
       if (listId && i.listId !== listId) return true;
+      db.data.tombstones[`reminderItem:${i.id}`] = now;
       return false;
     });
     await db.write();
+    notifyLocalMutation();
   },
 
   sendSystemNotification: async (title: string, body: string, subtitle?: string) => {
@@ -612,17 +844,118 @@ const electronAPI: any = {
   },
   updateAISettings: async (settings: any) => {
     const db = await getDb();
+    const now = new Date().toISOString();
     const current = db.data.aiSettings || { models: [], activeModelId: null };
     const updated = { ...current, ...settings };
     if (Array.isArray(updated.models)) {
-      updated.models = updated.models.map((m: any) => ({
-        ...m,
-        apiKey: encryptString(m.apiKey)
-      }));
+      const oldModels = current.models || [];
+      const nextIds = new Set(updated.models.map((m: any) => m.id));
+      db.data.tombstones = db.data.tombstones || {};
+      for (const oldM of oldModels) {
+        if (oldM?.id && !nextIds.has(oldM.id)) {
+          db.data.tombstones[`aiModel:${oldM.id}`] = now;
+        }
+      }
+      updated.models = updated.models.map((m: any) => {
+        delete db.data.tombstones[`aiModel:${m.id}`];
+        return {
+          ...m,
+          updatedAt: m.updatedAt || now,
+          apiKey: encryptString(m.apiKey),
+        };
+      });
     }
     db.data.aiSettings = updated;
     await db.write();
+    notifyLocalMutation();
     return true;
+  },
+
+  // GitHub Multi-Device Sync Bridge
+  getSyncConfig: async () => {
+    return await ensureSyncConfig();
+  },
+  saveSyncConfig: async (patch: Partial<SyncConfig>) => {
+    const current = await ensureSyncConfig();
+    const next: SyncConfig = { ...current, ...patch };
+    return await persistSyncConfig(next);
+  },
+  onLocalDataMutated: (callback: () => void) => {
+    localMutationListeners.add(callback);
+    return () => {
+      localMutationListeners.delete(callback);
+    };
+  },
+  buildLocalSyncPayload: async (): Promise<SyncVaultPayload> => {
+    const db = await getDb();
+    const cfg = await ensureSyncConfig();
+    const plat = getRuntimePlatform();
+    const aiModels = (db.data.aiSettings?.models || []).map((m: any) => ({
+      ...m,
+      apiKey: decryptString(m.apiKey),
+      updatedAt: m.updatedAt || new Date().toISOString(),
+    }));
+    return {
+      schemaVersion: 1,
+      exportedAt: new Date().toISOString(),
+      projects: (db.data.projects || []).map((p: any) =>
+        stampProjectForDevice(hydrateProjectForDevice(p, cfg.deviceId, plat), cfg.deviceId)
+      ),
+      systems: db.data.systems || [],
+      accounts: (db.data.accounts || []).map((a: any) => ({
+        ...a,
+        password: decryptString(a.password),
+      })),
+      sshInfo: (db.data.sshInfo || []).map((s: any) => ({
+        ...stampSSHForDevice(hydrateSSHForDevice(s, cfg.deviceId, plat), cfg.deviceId),
+        password: decryptString(s.password),
+      })),
+      reminderLists: db.data.reminderLists || [],
+      reminderItems: db.data.reminderItems || [],
+      aiModels,
+      activeModelId: db.data.aiSettings?.activeModelId || null,
+      tombstones: db.data.tombstones || {},
+    };
+  },
+  applyMergedSyncPayload: async (merged: SyncVaultPayload): Promise<void> => {
+    const db = await getDb();
+    const cfg = await ensureSyncConfig();
+    const plat = getRuntimePlatform();
+
+    db.data.projects = (merged.projects || []).map((p) =>
+      hydrateProjectForDevice(p, cfg.deviceId, plat)
+    );
+    db.data.systems = merged.systems || [];
+    db.data.accounts = (merged.accounts || []).map((a) => ({
+      ...a,
+      password: encryptString(a.password),
+    }));
+    db.data.sshInfo = (merged.sshInfo || []).map((s) => ({
+      ...hydrateSSHForDevice(s, cfg.deviceId, plat),
+      password: encryptString(s.password || ''),
+    }));
+    db.data.reminderLists = merged.reminderLists || [];
+    db.data.reminderItems = merged.reminderItems || [];
+    db.data.tombstones = merged.tombstones || {};
+
+    if (cfg.syncAiModels !== false && Array.isArray(merged.aiModels)) {
+      db.data.aiSettings = {
+        ...(db.data.aiSettings || { models: [], activeModelId: null }),
+        models: merged.aiModels.map((m) => ({
+          ...m,
+          apiKey: encryptString(m.apiKey),
+        })),
+        activeModelId:
+          merged.activeModelId !== undefined
+            ? merged.activeModelId
+            : db.data.aiSettings?.activeModelId ?? null,
+      };
+    }
+
+    await db.write();
+    if (typeof window !== 'undefined') {
+      window.dispatchEvent(new CustomEvent('fileclaw-sync-applied'));
+    }
   },
 
   // File system invokes
